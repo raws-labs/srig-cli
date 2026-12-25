@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -69,5 +71,50 @@ func TestWaitFlashDoneReportsFailure(t *testing.T) {
 	}}
 	if _, err := waitFlashDone(context.Background(), ws, true); err == nil || err.Error() != "flash failed: exit status 255" {
 		t.Errorf("err = %v, want flash failed: exit status 255", err)
+	}
+}
+
+type blockingWS struct{}
+
+func (blockingWS) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	<-ctx.Done()
+	return 0, nil, ctx.Err()
+}
+
+type slowWS struct {
+	frames []string
+	gap    time.Duration
+}
+
+func (f *slowWS) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	case <-time.After(f.gap):
+	}
+	fr := f.frames[0]
+	f.frames = f.frames[1:]
+	return websocket.MessageText, []byte(fr), nil
+}
+
+// A flash that keeps sending progress is waited for however long it takes; one
+// that goes quiet is given up on after flashQuiet.
+func TestWaitFlashDoneWaitsWhileProgressArrives(t *testing.T) {
+	old := flashQuiet
+	flashQuiet = 100 * time.Millisecond
+	defer func() { flashQuiet = old }()
+
+	frames := []string{}
+	for i := 0; i < 10; i++ {
+		frames = append(frames, `{"type":"flash_output","line":"Writing"}`)
+	}
+	frames = append(frames, `{"type":"flash_done","success":true}`)
+	if _, err := waitFlashDone(context.Background(), &slowWS{frames: frames, gap: 40 * time.Millisecond}, true); err != nil {
+		t.Fatalf("flash with steady progress failed: %v", err)
+	}
+
+	_, err := waitFlashDone(context.Background(), blockingWS{}, true)
+	if err == nil || !strings.Contains(err.Error(), "sent nothing") {
+		t.Errorf("err = %v, want a quiet flash error", err)
 	}
 }

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -67,10 +68,15 @@ func NewFlashCmd(c **client.Client, jsonFlag *bool) *cobra.Command {
 				output.Info(fmt.Sprintf("flashing %s (%d bytes) to session %s", filePath, len(flashBytes), sess.ID))
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			ctx, cancel := context.Background(), context.CancelFunc(func() {})
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+			}
 			defer cancel()
 
-			ws, err := (*c).DialSerialWS(ctx, sess.ID)
+			dialCtx, cancelDial := context.WithTimeout(ctx, 30*time.Second)
+			defer cancelDial()
+			ws, err := (*c).DialSerialWS(dialCtx, sess.ID)
 			if err != nil {
 				return fmt.Errorf("connect to session: %w", err)
 			}
@@ -87,9 +93,12 @@ func NewFlashCmd(c **client.Client, jsonFlag *bool) *cobra.Command {
 			// Wait for flash_done via WS
 			pctRe := regexp.MustCompile(`Writing at.*?(\d+(?:\.\d+)?)\s*%`)
 			for {
-				_, data, err := ws.Read(ctx)
+				data, err := readFlashFrame(ctx, ws)
 				if err != nil {
-					return fmt.Errorf("lost connection while flashing: %w", err)
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return fmt.Errorf("flash did not finish within %s", timeout)
+					}
+					return err
 				}
 
 				var msg map[string]any
@@ -134,6 +143,6 @@ func NewFlashCmd(c **client.Client, jsonFlag *bool) *cobra.Command {
 	}
 
 	cmd.Flags().String("session", "", "Session ID (auto-detects active session if omitted)")
-	cmd.Flags().Duration("timeout", 2*time.Minute, "Timeout for flash operation")
+	cmd.Flags().Duration("timeout", 0, "Give up after this long in total (0: wait as long as the flash makes progress)")
 	return cmd
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -163,10 +164,10 @@ func runOnSession(parent context.Context, c *client.Client, sess *client.Session
 		parent = context.Background()
 	}
 
-	// First: flash (generous fixed timeout, independent of --timeout).
-	flashCtx, cancelFlash := context.WithTimeout(parent, 2*time.Minute)
-	defer cancelFlash()
-	ws, err := c.DialSerialWS(flashCtx, sess.ID)
+	// First: flash, for as long as it makes progress (independent of --timeout).
+	dialCtx, cancelDial := context.WithTimeout(parent, 30*time.Second)
+	defer cancelDial()
+	ws, err := c.DialSerialWS(dialCtx, sess.ID)
 	if err != nil {
 		if parent.Err() != nil {
 			return runner.Outcome{ExitCode: 130, Reason: "interrupted"}, nil
@@ -180,7 +181,7 @@ func runOnSession(parent context.Context, c *client.Client, sess *client.Session
 		}
 		return runner.Outcome{}, fmt.Errorf("upload firmware: %w", err)
 	}
-	early, err := waitFlashDone(flashCtx, ws, jsonFlag)
+	early, err := waitFlashDone(parent, ws, jsonFlag)
 	if err != nil {
 		if parent.Err() != nil {
 			return runner.Outcome{ExitCode: 130, Reason: "interrupted"}, nil
@@ -294,9 +295,9 @@ func waitFlashDone(ctx context.Context, ws wsReader, jsonFlag bool) ([][]byte, e
 	var early [][]byte
 	started := false
 	for {
-		_, raw, err := ws.Read(ctx)
+		raw, err := readFlashFrame(ctx, ws)
 		if err != nil {
-			return nil, fmt.Errorf("lost connection while flashing: %w", err)
+			return nil, err
 		}
 		if decoded, ok := serialData(raw); ok {
 			if started {
@@ -322,6 +323,28 @@ func waitFlashDone(ctx context.Context, ws wsReader, jsonFlag bool) ([][]byte, e
 			return nil, fmt.Errorf("flash failed: %s", errMsg)
 		}
 	}
+}
+
+// flashQuiet is how long a flash may send nothing before the CLI gives up on
+// it. There is no limit on its total time: a large image that compresses badly
+// takes over 10 minutes on some boards. The server ends a write that stops
+// making progress and reports that, so this fires only when the connection is
+// gone.
+var flashQuiet = 2 * time.Minute
+
+// readFlashFrame reads the next frame of a flash, or fails once the flash has
+// sent nothing for flashQuiet.
+func readFlashFrame(ctx context.Context, ws wsReader) ([]byte, error) {
+	rctx, cancel := context.WithTimeout(ctx, flashQuiet)
+	defer cancel()
+	_, raw, err := ws.Read(rctx)
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("the flash sent nothing for %s", flashQuiet)
+		}
+		return nil, fmt.Errorf("lost connection while flashing: %w", err)
+	}
+	return raw, nil
 }
 
 // wsReader is the subset of *websocket.Conn that waitFlashDone needs.
